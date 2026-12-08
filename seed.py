@@ -1,6 +1,6 @@
 import json
 from sqlalchemy.orm import Session
-from . import models
+import models
 
 DEFAULT_PERMS = {
     "admin":      {"academic": True, "schedules": True, "students": True, "users": True, "lectures_manage": False, "live_stream": False, "monitoring": True},
