@@ -44,6 +44,126 @@ def serve_frontend():
         return FileResponse("index.html")
     return {"message": "Afaq LMS FastAPI is running. Visit /docs for Swagger UI."}
 
+
+# -------------------- BOOTSTRAP & SYNC HELPERS --------------------
+@app.get("/api/v1/bootstrap")
+def bootstrap_state(db: Session = Depends(get_db)):
+    years = [{"id": y.id, "name": y.name, "isActive": y.is_active} for y in db.query(models.AcademicYear).all()]
+    semesters = [{"id": s.id, "name": s.name, "yearId": s.year_id or "", "isActive": s.is_active} for s in db.query(models.Semester).all()]
+    levels = [{"id": l.id, "name": l.name, "order": l.order} for l in db.query(models.Level).order_by(models.Level.order).all()]
+    majors = [{
+        "id": m.id, "name": m.name, "code": m.code, "hasSections": m.has_sections,
+        "sections": [{"id": s.id, "name": s.name} for s in m.sections]
+    } for m in db.query(models.Major).all()]
+    courses = [{
+        "id": c.id, "code": c.code, "name": c.name, "majorId": c.major_id,
+        "levelId": c.level_id, "semesterId": c.semester_id, "credits": c.credits
+    } for c in db.query(models.Course).all()]
+    users = [{
+        "id": u.id, "name": u.name, "username": u.username, "password": u.password,
+        "role": u.role, "email": u.email, "specialty": u.specialty, "active": u.active
+    } for u in db.query(models.User).all()]
+    carry_map: Dict[str, List[str]] = {}
+    for c in db.query(models.StudentCarryover).all():
+        carry_map.setdefault(c.student_id, []).append(c.course_id)
+    students = [{
+        "id": st.id, "academicId": st.academic_id, "name": st.name,
+        "majorId": st.major_id, "sectionId": st.section_id or "", "levelId": st.level_id,
+        "carryoverCourseIds": carry_map.get(st.id, []), "active": st.active
+    } for st in db.query(models.Student).all()]
+    schedules = [{
+        "id": s.id, "courseId": s.course_id, "instructorId": s.instructor_id,
+        "day": s.day, "time": s.time, "room": s.room, "isShared": s.is_shared,
+        "targets": [{"majorId": t.major_id, "sectionId": t.section_id or "", "levelId": t.level_id} for t in s.targets]
+    } for s in db.query(models.Schedule).all()]
+    lectures = [{
+        "id": l.id, "courseId": l.course_id, "instructorId": l.instructor_id,
+        "title": l.title, "description": l.description, "status": l.status,
+        "isLiveNow": l.is_live_now, "createdAt": l.created_at, "videoDurationSec": l.video_duration_sec,
+        "contents": [{"id": c.id, "type": c.type, "name": c.name, "size": c.size, "url": c.url} for c in l.contents]
+    } for l in db.query(models.Lecture).all()]
+    tracking: Dict[str, Dict[str, dict]] = {}
+    for tr in db.query(models.LectureTracking).all():
+        tracking.setdefault(tr.lecture_id, {})[tr.student_id] = {
+            "attendedLive": tr.attended_live, "watchedVideo": tr.watched_video,
+            "watchSeconds": tr.watch_seconds, "viewedContentIds": json.loads(tr.viewed_content_ids or "[]"),
+            "lastActive": tr.last_active
+        }
+    assignments = [{
+        "id": a.id, "courseId": a.course_id, "instructorId": a.instructor_id,
+        "title": a.title, "description": a.description, "dueDate": a.due_date,
+        "maxGrade": a.max_grade, "createdAt": a.created_at
+    } for a in db.query(models.Assignment).all()]
+    submissions: Dict[str, Dict[str, dict]] = {}
+    for sub in db.query(models.AssignmentSubmission).all():
+        submissions.setdefault(sub.assignment_id, {})[sub.student_id] = {
+            "text": sub.text, "fileName": sub.file_name, "fileUrl": sub.file_url,
+            "submittedAt": sub.submitted_at, "grade": sub.grade, "feedback": sub.feedback
+        }
+    permissions = {r.role: json.loads(r.permissions_json) for r in db.query(models.RolePermission).all()}
+    return {
+        "years": years, "semesters": semesters, "levels": levels, "majors": majors,
+        "courses": courses, "users": users, "students": students, "schedules": schedules,
+        "lectures": lectures, "tracking": tracking, "assignments": assignments,
+        "submissions": submissions, "permissions": permissions, "liveChat": {}
+    }
+
+@app.put("/api/v1/years/{item_id}/activate")
+def activate_year(item_id: str, db: Session = Depends(get_db)):
+    db.query(models.AcademicYear).update({models.AcademicYear.is_active: False})
+    db.query(models.AcademicYear).filter(models.AcademicYear.id == item_id).update({models.AcademicYear.is_active: True})
+    db.commit()
+    return {"ok": True}
+
+@app.put("/api/v1/semesters/{item_id}/activate")
+def activate_semester(item_id: str, db: Session = Depends(get_db)):
+    db.query(models.Semester).update({models.Semester.is_active: False})
+    db.query(models.Semester).filter(models.Semester.id == item_id).update({models.Semester.is_active: True})
+    db.commit()
+    return {"ok": True}
+
+@app.delete("/api/v1/lectures/{lec_id}/contents/{cnt_id}")
+def delete_lecture_content(lec_id: str, cnt_id: str, db: Session = Depends(get_db)):
+    db.query(models.LectureContent).filter_by(lecture_id=lec_id, id=cnt_id).delete()
+    db.commit()
+    return {"ok": True}
+
+@app.delete("/api/v1/users/{user_id}")
+def delete_user(user_id: str, db: Session = Depends(get_db)):
+    db.query(models.User).filter(models.User.id == user_id).delete()
+    db.commit()
+    return {"ok": True}
+
+@app.post("/api/v1/users/{user_id}/toggle-active")
+def toggle_user_active_api(user_id: str, db: Session = Depends(get_db)):
+    u = db.query(models.User).filter(models.User.id == user_id).first()
+    if not u: raise HTTPException(404, "Not found")
+    u.active = not u.active
+    db.commit()
+    return {"active": u.active}
+
+@app.post("/api/v1/students/import-json")
+def import_students_json(items: List[schemas.StudentIn], db: Session = Depends(get_db)):
+    added = 0
+    for item in items:
+        if db.query(models.Student).filter(models.Student.academic_id == item.academic_id).first():
+            continue
+        db.add(models.Student(id=new_id("st"), **item.model_dump()))
+        added += 1
+    db.commit()
+    return {"imported": added}
+
+@app.post("/api/v1/courses/import-json")
+def import_courses_json(items: List[schemas.CourseIn], db: Session = Depends(get_db)):
+    added = 0
+    for item in items:
+        if db.query(models.Course).filter(models.Course.code == item.code).first():
+            continue
+        db.add(models.Course(id=new_id("c"), **item.model_dump()))
+        added += 1
+    db.commit()
+    return {"imported": added}
+
 # -------------------- AUTH --------------------
 @app.post("/api/v1/auth/login")
 def login(payload: schemas.LoginRequest, db: Session = Depends(get_db)):
