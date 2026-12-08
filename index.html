@@ -2632,7 +2632,12 @@ function toggleDemoAudio() {
 // ============================================================================
 let camEnabled = false;
 let micEnabled = false;
+let screenEnabled = false;
 let virtualCamMode = false;
+let activeScreenStream = null;
+let liveWs = null;
+let liveFrameInterval = null;
+let liveAudioSender = null;
 let pipCorner = 'bottom-left'; // bottom-left | bottom-right
 let activeCamStream = null;
 let liveAudioCtx = null;
@@ -2653,6 +2658,7 @@ function openLiveStudioModal(lecId) {
       <div class="lg:col-span-2 space-y-3">
         <div class="relative rounded-2xl overflow-hidden bg-slate-900 aspect-video flex items-center justify-center border border-slate-800">
           <video id="live-video-el" autoplay muted playsinline class="hidden"></video>
+          <video id="live-screen-el" autoplay muted playsinline class="hidden"></video>
           <canvas id="live-canvas-el" width="720" height="405" class="w-full h-full object-cover cursor-crosshair"></canvas>
           <div id="live-badge" class="${lec.isLiveNow ? '' : 'hidden'} absolute top-3 right-3 px-3 py-1 rounded-full bg-rose-600 text-white text-xs font-bold flex items-center gap-1.5 shadow">
             <span class="w-2 h-2 rounded-full bg-white live-dot"></span>
@@ -2705,6 +2711,9 @@ function openLiveStudioModal(lecId) {
             </button>
             <button type="button" id="btn-toggle-mic" onclick="toggleLiveMic()" class="px-3 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold flex items-center gap-1.5">
               <i data-lucide="mic-off" class="w-4 h-4"></i><span>المايك</span>
+            </button>
+            <button type="button" id="btn-toggle-screen" onclick="toggleScreenShare()" class="px-3 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold flex items-center gap-1.5">
+              <i data-lucide="monitor-up" class="w-4 h-4"></i><span>مشاركة الشاشة</span>
             </button>
             <button type="button" id="btn-toggle-rec" onclick="toggleRecording('${lec.id}')" ${lec.isLiveNow ? '' : 'disabled'} class="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5">
               <i data-lucide="disc" class="w-4 h-4"></i><span>تسجيل</span>
@@ -2884,18 +2893,23 @@ function initLiveWhiteboardCanvas(title) {
   function draw() {
     if (!document.getElementById('live-canvas-el')) return;
     tick++;
-    ctx.fillStyle = '#0f172a';
-    ctx.fillRect(0, 0, 720, 405);
-
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.1)';
-    ctx.lineWidth = 1;
-    for (let x = 0; x < 720; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 405); ctx.stroke(); }
-    for (let y = 0; y < 405; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(720, y); ctx.stroke(); }
-
-    ctx.fillStyle = '#818cf8';
-    ctx.font = 'bold 17px Arial';
-    ctx.textAlign = 'center';
-    ctx.fillText('السبورة التفاعلية للبث المباشر: ' + title.slice(0, 38), 360, 34);
+    const screenEl = document.getElementById('live-screen-el');
+    if (screenEnabled && screenEl && screenEl.readyState >= 2) {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, 720, 405);
+      ctx.drawImage(screenEl, 0, 0, 720, 405);
+    } else {
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, 720, 405);
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.1)';
+      ctx.lineWidth = 1;
+      for (let x = 0; x < 720; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 405); ctx.stroke(); }
+      for (let y = 0; y < 405; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(720, y); ctx.stroke(); }
+      ctx.fillStyle = '#818cf8';
+      ctx.font = 'bold 17px Arial';
+      ctx.textAlign = 'center';
+      ctx.fillText('السبورة التفاعلية للبث المباشر: ' + title.slice(0, 38), 360, 34);
+    }
 
     boardItems.forEach(item => renderBoardItem(ctx, item));
     if (currentDraftItem) renderBoardItem(ctx, currentDraftItem);
@@ -2998,6 +3012,113 @@ function initLiveWhiteboardCanvas(title) {
   liveAnimFrame = requestAnimationFrame(draw);
 }
 
+
+async function toggleScreenShare() {
+  const btn = document.getElementById('btn-toggle-screen');
+  if (screenEnabled) {
+    screenEnabled = false;
+    if (activeScreenStream) {
+      activeScreenStream.getTracks().forEach(t => t.stop());
+      activeScreenStream = null;
+    }
+    if (btn) {
+      btn.className = 'px-3 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold flex items-center gap-1.5';
+      btn.innerHTML = '<i data-lucide="monitor-up" class="w-4 h-4"></i><span>مشاركة الشاشة</span>';
+      lucide.createIcons({ root: btn });
+    }
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    return showToast('مشاركة الشاشة غير مدعومة في هذا المتصفح (تعمل عادة على متصفح الكمبيوتر عبر HTTPS)', 'warning');
+  }
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+    activeScreenStream = stream;
+    screenEnabled = true;
+    const screenEl = document.getElementById('live-screen-el');
+    if (screenEl) {
+      screenEl.srcObject = stream;
+      try { await screenEl.play(); } catch (e) {}
+    }
+    stream.getVideoTracks()[0].onended = () => {
+      if (screenEnabled) toggleScreenShare();
+    };
+    if (btn) {
+      btn.className = 'px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5';
+      btn.innerHTML = '<i data-lucide="monitor-off" class="w-4 h-4"></i><span>إيقاف الشاشة</span>';
+      lucide.createIcons({ root: btn });
+    }
+    showToast('بدأت مشاركة الشاشة مع السبورة والكاميرا');
+  } catch (err) {
+    showToast('تم إلغاء مشاركة الشاشة أو لم يسمح المتصفح بها', 'warning');
+  }
+}
+
+function connectInstructorLiveWs(lecId) {
+  if (!USE_SERVER_API) return;
+  try {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    liveWs = new WebSocket(`${proto}//${location.host}/ws/live/${lecId}`);
+    liveWs.onopen = () => {
+      // Stream composite canvas frames (Whiteboard + Camera PiP + Screen Share) at ~8 FPS
+      if (liveFrameInterval) clearInterval(liveFrameInterval);
+      liveFrameInterval = setInterval(() => {
+        const cvs = document.getElementById('live-canvas-el');
+        if (cvs && liveWs && liveWs.readyState === 1) {
+          const frameData = cvs.toDataURL('image/jpeg', 0.6);
+          liveWs.send(JSON.stringify({ type: 'frame', data: frameData }));
+        }
+      }, 125);
+      startLiveAudioWsSender();
+    };
+    liveWs.onmessage = ev => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'chat') appendLiveChatMsg(lecId, msg.payload);
+      } catch (e) {}
+    };
+  } catch (e) {}
+}
+
+function startLiveAudioWsSender() {
+  if (liveAudioSender && liveAudioSender.state !== 'inactive') {
+    try { liveAudioSender.stop(); } catch (e) {}
+  }
+  if (!activeCamStream || !micEnabled || activeCamStream.getAudioTracks().length === 0) return;
+  try {
+    const audioOnly = new MediaStream(activeCamStream.getAudioTracks());
+    const rec = new MediaRecorder(audioOnly);
+    liveAudioSender = rec;
+    rec.ondataavailable = e => {
+      if (e.data && e.data.size > 0 && liveWs && liveWs.readyState === 1) {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          if (liveWs && liveWs.readyState === 1) {
+            liveWs.send(JSON.stringify({ type: 'audio', data: reader.result }));
+          }
+        };
+        reader.readAsDataURL(e.data);
+      }
+    };
+    rec.start(900);
+  } catch (e) {}
+}
+
+function appendLiveChatMsg(lecId, msgObj) {
+  if (!db.liveChat[lecId]) db.liveChat[lecId] = [];
+  db.liveChat[lecId].push(msgObj);
+  const box = document.getElementById('live-chat-box');
+  if (box) {
+    box.innerHTML = db.liveChat[lecId].map(m => `
+      <div class="bg-white p-2.5 rounded-xl border border-slate-200">
+        <div class="flex justify-between text-[10px] text-slate-400 mb-0.5"><strong class="text-indigo-700">${escapeHtml(m.sender)}</strong><span>${m.time}</span></div>
+        <div class="text-slate-700">${escapeHtml(m.text)}</div>
+      </div>
+    `).join('');
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
 function togglePipCorner() {
   pipCorner = pipCorner === 'bottom-left' ? 'bottom-right' : 'bottom-left';
 }
@@ -3087,6 +3208,7 @@ async function toggleLiveMic() {
     lucide.createIcons({ root: btn });
   }
   await ensureMediaStream();
+  if (liveWs && liveWs.readyState === 1) startLiveAudioWsSender();
 }
 
 function sendLiveChat(e, lecId) {
@@ -3095,12 +3217,14 @@ function sendLiveChat(e, lecId) {
   const text = inp.value.trim();
   if (!text) return;
   if (!db.liveChat[lecId]) db.liveChat[lecId] = [];
-  db.liveChat[lecId].push({
+  const msgObj = {
     sender: currentUser.name,
     role: ROLES_META[currentUser.role]?.label || '',
     text,
     time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
-  });
+  };
+  db.liveChat[lecId].push(msgObj);
+  if (liveWs && liveWs.readyState === 1) liveWs.send(JSON.stringify({ type: 'chat', payload: msgObj }));
   saveState();
   inp.value = '';
   const box = document.getElementById('live-chat-box');
@@ -3145,6 +3269,7 @@ async function startLiveBroadcast(lecId, alreadyActive = false) {
     await ensureMediaStream();
   }
   rebuildCompositeStream();
+  connectInstructorLiveWs(lecId);
 
   if (liveTimerInterval) clearInterval(liveTimerInterval);
   liveSeconds = 0;
@@ -3224,6 +3349,12 @@ function stopLiveAndSave(lecId) {
 function stopLiveMedia() {
   if (liveTimerInterval) { clearInterval(liveTimerInterval); liveTimerInterval = null; }
   if (liveAnimFrame) { cancelAnimationFrame(liveAnimFrame); liveAnimFrame = null; }
+  if (liveFrameInterval) { clearInterval(liveFrameInterval); liveFrameInterval = null; }
+  if (liveAudioSender && liveAudioSender.state !== 'inactive') { try { liveAudioSender.stop(); } catch (e) {} }
+  liveAudioSender = null;
+  if (liveWs) { try { liveWs.close(); } catch (e) {} liveWs = null; }
+  if (activeScreenStream) { activeScreenStream.getTracks().forEach(t => t.stop()); activeScreenStream = null; }
+  screenEnabled = false;
   if (activeCamStream) {
     activeCamStream.getTracks().forEach(t => t.stop());
     activeCamStream = null;
@@ -3835,9 +3966,41 @@ function startStudentLiveCanvas(lec) {
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   let tick = 0;
+  let lastRemoteFrameTime = 0;
+  let remoteImg = new Image();
+
+  if (USE_SERVER_API) {
+    try {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      liveWs = new WebSocket(`${proto}//${location.host}/ws/live/${lec.id}`);
+      liveWs.onmessage = ev => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'frame' && msg.data) {
+            remoteImg.onload = () => {
+              lastRemoteFrameTime = Date.now();
+              if (document.getElementById('student-live-canvas')) {
+                ctx.drawImage(remoteImg, 0, 0, 720, 405);
+              }
+            };
+            remoteImg.src = msg.data;
+          } else if (msg.type === 'audio' && msg.data) {
+            const aud = new Audio(msg.data);
+            aud.play().catch(() => {});
+          } else if (msg.type === 'chat' && msg.payload) {
+            appendLiveChatMsg(lec.id, msg.payload);
+          }
+        } catch (e) {}
+      };
+    } catch (e) {}
+  }
   function frame() {
     if (!document.getElementById('student-live-canvas')) return;
     tick++;
+    if (Date.now() - lastRemoteFrameTime < 2500) {
+      demoVideoAnimFrame = requestAnimationFrame(frame);
+      return;
+    }
     ctx.fillStyle = '#0f172a';
     ctx.fillRect(0, 0, 720, 405);
 
